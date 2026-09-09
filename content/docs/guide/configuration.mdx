@@ -5,6 +5,8 @@ description: ""
 
 ## Engine configuration (`cryden.Config`)
 
+This is the current, complete field list. Every field beyond the first four is independently optional — leaving it unset turns that one feature off and changes nothing else. See [Features](/docs/features) for what each field turns on and [Code Examples](/docs/guide/examples) for a runnable snippet of every one of them.
+
 ```go
 type Config struct {
 	// Required — no default exists for any of these. cryden.New()
@@ -14,9 +16,57 @@ type Config struct {
 	Sessions  store.SessionStore
 	Audit     store.AuditStore
 
-	// Optional — only needed if using RequestEmailChange/ConfirmEmailChange.
+	// Email verification / email change — both required together,
+	// or leave both unset.
 	Verifications store.VerificationStore
 	EmailSender   notify.EmailSender
+
+	// Magic-link (passwordless) login. Requires Verifications too.
+	MagicLinkSender notify.MagicLinkSender
+
+	// OAuth login/signup with any provider.
+	OAuth store.OAuthStore
+
+	// TOTP (authenticator app) second factor. Requires EncryptionKey.
+	TOTP           store.TOTPStore
+	EncryptionKey  string
+	TOTPIssuerName string // default: "Cryden"
+
+	// Passkeys (WebAuthn) second factor. Requires EncryptionKey and
+	// all three WebAuthnRP* fields below.
+	WebAuthn              store.WebAuthnCredentialStore
+	WebAuthnRPID          string
+	WebAuthnRPDisplayName string
+	WebAuthnRPOrigins     []string
+
+	// Recovery (backup) codes, offered alongside a real second factor.
+	RecoveryCodes store.RecoveryCodeStore
+
+	// API keys for machine-to-machine auth.
+	APIKeys      store.APIKeyStore
+	APIKeyPrefix string // default: "ck"
+
+	// Webhooks — the engine notifies the host app of key events.
+	Webhooks      notify.WebhookSender
+	WebhookEvents []store.AuditEventType // default: cryden.DefaultWebhookEvents()
+
+	// Password policy and breach checking. The zero-valued
+	// PasswordPolicy applies security.DefaultPasswordPolicy — unlike
+	// every other feature here, there is no "off" state for policy.
+	PasswordPolicy          security.PasswordPolicy
+	BreachedPasswordChecker security.BreachedPasswordChecker
+
+	// Named-session geolocation. Device labels work with this unset.
+	Geolocator security.IPGeolocator
+
+	// Login anomaly detection and credential-stuffing detection.
+	// Both thresholds structs default when left entirely zero-valued.
+	Anomalies                     store.AnomalyStore
+	AnomalyThresholds             security.AnomalyThresholds
+	CredentialStuffingThresholds  security.CredentialStuffingThresholds
+
+	// Host-supplied data attached to every access token.
+	AccessTokenClaims token.ClaimsProvider
 
 	// Optional — sensible defaults applied if left unset.
 	AccessTokenTTL         time.Duration // default: 15 minutes
@@ -27,6 +77,12 @@ type Config struct {
 	LockoutThreshold       int           // default: 5 failed attempts
 	LockoutDuration        time.Duration // default: 15 minutes
 	Logger                 logger.Logger // default: ConsoleJSONLogger
+
+	// Replace the default in-memory implementations built from the
+	// tuning knobs above. Both are injected already-constructed, the
+	// same as every store.
+	RateLimiter security.RateLimiter // e.g. security.NewRedisRateLimiter(...)
+	Hasher      security.Hasher      // e.g. security.NewArgon2idHasher(...)
 }
 ```
 

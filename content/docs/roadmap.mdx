@@ -5,7 +5,9 @@ description: "What is shipped and verified, what is built but not yet independen
 
 This roadmap distinguishes what is **shipped and verified**, what is **built but not yet independently verified in production**, and what is **planned but not yet built.** Version numbers follow standard semantic versioning: additive, non-breaking features are minor releases (`v2.1.0`, `v2.2.0`, ...); a genuinely breaking change to the engine's public API would be the next major release (`v3.0.0`), which is not currently planned.
 
-## Shipped — `cryden` v2.0.0
+## Shipped — `cryden` v2
+
+The bullets below were true at `v2.0.0`. Everything after that first paragraph has since shipped as additive, non-breaking `v2.x` releases — see [Features](/docs/features) for how each one works and [Engineering Review](/docs/engineering-review) for an independent look at the whole codebase as it stands today.
 
 - Signup, login, logout (single session and all sessions)
 - JWT access tokens (stateless, short-lived) with algorithm-confusion attack rejection
@@ -17,8 +19,25 @@ This roadmap distinguishes what is **shipped and verified**, what is **built but
 - Email change with confirmation-before-effect (via a single-use, expiring verification token)
 - Rate limiting (per-user/IP, on login and signup)
 - Structured audit logging, separate from operational logging
-- One production storage backend: Postgres, with real integration tests run against a live database
 - Automated test suite covering unit tests per package and Postgres integration tests, including the reuse-detection and lockout-persistence properties specifically
+
+**Since shipped, additive and non-breaking:**
+
+- OAuth login/signup with any provider, with explicit account-collision handling rather than auto-linking
+- Two-factor authentication: TOTP and passkeys (WebAuthn), sharing one login-pause state
+- Magic-link (passwordless) login for existing accounts
+- Recovery (backup) codes as a second-factor fallback
+- Breached-password checking (interface-only) and a configurable password policy
+- Login anomaly detection and credential-stuffing detection, both strictly report-only
+- Named/fingerprinted sessions (device plus optional geolocation)
+- A Redis-backed rate limiter, as a drop-in second implementation of the same interface
+- Argon2id as a second password hasher, with automatic upgrade-on-login from bcrypt
+- A second production storage backend, SQLite, alongside Postgres
+- Cloud logger integration primitives (level filtering, redaction, fan-out)
+- Extensible JWT claims, for a host to attach its own authorization data to access tokens
+- API keys for machine-to-machine auth, deliberately outside the second-factor system
+- Webhooks, so the engine notifies the host app of key events instead of waiting to be polled
+- Four read-only, surface-only AI-assisted admin tools: a weekly digest, a support-ticket assistant, a config tuning advisor, and an Ask-AI widget for a host's own end users
 
 ## Shipped — `api` (HTTP wrapper)
 
@@ -47,23 +66,21 @@ A full-stack Google Keep-style notes app (Go/`net/http` backend, React/Vite fron
 
 ## Not yet independently verified
 
-- The engine's Postgres implementation and the API's smoke test have been run against local test databases and a personal Supabase development project. They have not yet been run under real, sustained production load, nor under any external security audit.
+- The engine has extensive automated test coverage, including real integration tests against live Postgres and SQLite databases and genuine WebAuthn ceremonies, but has not yet undergone external, professional security audit.
 - The `api` repository's edge rate limiter default threshold is a reasonable starting estimate, not a value derived from observed real-world traffic.
 
 ## Planned — near-term (v2.x, additive, non-breaking)
 
-- **OAuth (Google, GitHub) identity linking.** The engine-side primitive (`LoginWithOAuth`, an `OAuthStore` interface for linking external identities to a `User`) is designed but not yet built. The actual OAuth redirect/callback exchange is inherently HTTP-shaped and will live entirely in the `api` repository, calling one engine function once a provider identity has been confirmed — the engine itself will never perform an HTTP redirect or know about a specific provider. A specific, deliberate decision point not yet resolved: whether an OAuth login matching an existing password-based account's email should auto-link the accounts, or require explicit confirmation via the existing password login first (the latter is the currently-favored default, for account-takeover-resistance reasons).
-- **AI-assisted admin and query features**, exposed through `csax ai ...` subcommands: natural-language querying of user/session/audit data (via a structured, allowlisted intent layer — never raw LLM-generated SQL — see [design-decisions.md](/docs/design-decisions)), and natural-language-assisted security configuration auditing. Every action-taking feature (locking an account, applying a suggested fix) will require explicit human confirmation; nothing acts unsupervised. The `LLMProvider` interface will follow the same pattern as `Logger`/`EmailSender`: the engine defines the interface, the consuming application supplies its own provider and API key, and no default implementation calls any LLM provider on its own.
+- **`api` and `cli` catching up to the engine.** The engine (`cryden`) now ships everything listed above under "since shipped," but the `api` HTTP wrapper and the `csax` CLI were built against an earlier engine surface and have not yet been updated to expose OAuth, second factors, API keys, webhooks, or the AI-assisted admin tools over HTTP or the command line. This documentation set will get an equivalent pass once those two repositories catch up — see the note at the top of this file's `cryden`-specific sections for what "caught up" means in practice.
 - **Python SDK**, mirroring `sdk-js`'s design (thin HTTP client, typed errors, pluggable token storage) once the JavaScript SDK's shape has been validated by real use.
 - **React-specific SDK layer** (`useCryden()` hooks, a `<CrydenProvider>` context) built on top of the base JavaScript SDK, once the base SDK has seen real-world use.
 
 ## Planned — later, deliberately deferred
 
-- **A second storage backend** (most likely MongoDB or SQLite). SQLite specifically has come up as a way to support local-first/offline-capable deployments, in keeping with the "own your users" philosophy — but is treated as real, deliberate engine work to scope properly, not a quick fix for any particular development environment's limitations.
 - **Package distribution for `csax` via `npm`/`pip`** (pre-built binaries with thin wrapper packages, the same pattern used by tools like `esbuild` or `ripgrep`), so non-Go developers can install the CLI without a Go toolchain. Deferred until the CLI's command surface has stabilized through real use — packaging something still being reshaped is wasted effort.
-- **A public documentation website.** This documentation set is the content that would populate it; the site itself is deferred until the API and at least one SDK are both live, so the site documents a real, complete ecosystem rather than describing pieces that don't exist yet.
 - **A hosted, multi-tenant CrydenSync Cloud offering.** Explicitly out of scope for the foreseeable roadmap and would represent a significant philosophical and architectural departure (see [philosophy.md](/docs/philosophy)) requiring its own deliberate decision, not an incremental extension of the current self-hosted model.
-- **Additional advanced authentication methods**: MFA/TOTP, magic links, SMS OTP, WebAuthn/passkeys, SAML, SCIM. These were present in early conceptual planning but deliberately excluded from v2's scope in favor of depth on the core flows first.
+- **Organizations/multi-tenancy, SSO via OIDC/SAML, RBAC/permissions, and data export/delete-my-data.** Explicitly out of scope pending a deliberate go-ahead from the project owner, the same discipline that has governed every tier of engine work so far — not started casually just because a slot opened up.
+- **SMS OTP and passwordless primary passkey login** (passkeys are currently a second factor only; no-password-at-all primary login via passkey is a natural fast-follow now that magic-link forced the shared "login without a password" plumbing to exist).
 
 ## Philosophy behind this roadmap's sequencing
 
