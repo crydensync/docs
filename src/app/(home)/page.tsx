@@ -31,7 +31,7 @@ export default function HomePage() {
         rel="noreferrer"
         className="mb-6 inline-flex items-center gap-2 rounded-full border border-fd-border bg-fd-card px-4 py-1.5 text-xs text-fd-muted-foreground hover:bg-fd-accent"
       >
-        🎉 Latest release: v2.0.0
+        🎉 Latest release: v2.5.0
       </a>
 
       <h1 className="max-w-3xl text-4xl font-bold tracking-tight text-fd-foreground sm:text-5xl">
