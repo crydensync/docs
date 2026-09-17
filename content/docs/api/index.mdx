@@ -7,12 +7,24 @@ The `api` repository is a self-hosted HTTP wrapper around the CrydenSync engine.
 
 ## Who this is for
 
-- Developers whose application is not written in Go, and therefore cannot import the `cryden` engine directly.
+- Developers whose application is not written in Go, and therefore cannot import the `cryden` engine directly — Python, Node, Ruby, PHP, anything that can make an HTTP request.
 - Go developers who want a REST interface anyway (for a frontend SPA, for example) rather than embedding the engine in their own backend.
 
 ## Architecture in one sentence
 
-Every HTTP handler is a thin translation layer: parse the request, call the corresponding `cryden.*` engine function, map the result or error to an HTTP response. No authentication logic lives in this repository — it all lives in the engine.
+Every HTTP handler is a thin translation layer: parse the request, call the corresponding `cryden.*` engine function, map the result or error to an HTTP response. No authentication *logic* lives in this repository — it all lives in the engine. Anything this repo does add on top (console operator roles, per-user metadata, delivery logs, admin settings storage) is deliberately kept in its own tables, separate from cryden's own schema — see [design-decisions.md](/docs/design-decisions) for why the engine itself never grows a role or permission concept.
+
+## What's covered end to end
+
+- Core auth: signup, login, refresh, logout, sessions, change password, delete account, email change
+- OAuth login/signup: Google, GitHub, Microsoft, Discord, GitLab, and Apple
+- Second factors, all completing through one shared paused-login shape: TOTP, passkeys (WebAuthn), recovery codes
+- Magic-link (passwordless) login
+- Named sessions (device and, if a geolocator is configured, location)
+- API keys for machine-to-machine auth
+- An admin console surface, behind its own operator role, covering: user search and inspection, MFA/passkey adoption stats, password-hash migration progress, OAuth provider health, webhook and cloud-logging delivery logs, the weekly digest with scheduling and history, the support-ticket assistant, the config tuning advisor, anomaly review, and settings for the LLM provider and read-only database role the Ask-AI widget uses
+
+See [Endpoints](/docs/api/endpoints) for the full public/user-facing reference and [Admin Console](/docs/api/admin) for everything behind the operator role.
 
 ## Base URL and versioning
 
@@ -22,7 +34,7 @@ All endpoints are under a versioned prefix:
 https://your-deployment.example.com/v1/...
 ```
 
-The `/v1` prefix exists so that a future breaking change to the API contract can be introduced as `/v2` without breaking existing consumers still using `/v1` — the same reasoning that governs the engine's own `/v2` Go module path.
+The `/v1` prefix exists so that a future breaking change to the API contract can be introduced as `/v2` without breaking existing consumers still using `/v1` — the same reasoning that governs the engine's own `/v2` Go module path. One response shape did change within `/v1` already: `GET /v1/sessions` gained `label`/`device`/`location` fields when named sessions shipped — see [Endpoints](/docs/api/endpoints).
 
 ## Response envelope
 
@@ -42,7 +54,7 @@ Every response is one of exactly two shapes.
 
 ## Authentication
 
-Authenticated endpoints require an `Authorization: Bearer <access_token>` header. The access token is the short-lived JWT returned by `/v1/login` or `/v1/refresh`.
+Authenticated endpoints require an `Authorization: Bearer <access_token>` header. The access token is the short-lived JWT returned by `/v1/login` or `/v1/refresh`. Admin console endpoints require the same header, but the token must additionally carry a `role: "admin"` claim — see [Admin Console](/docs/api/admin) for how that's granted.
 
 ## CORS
 
@@ -51,12 +63,14 @@ The API requires an explicit, non-wildcard list of allowed origins, configured v
 ## Rate limiting
 
 Two independent layers apply:
-- The engine's own per-user rate limiting on login and signup specifically.
+- The engine's own per-user rate limiting on login and signup specifically (in-memory by default, or Redis-backed for multi-instance deployments).
 - The API's own coarser, per-IP rate limiting across the entire surface (see [rate-limiting.md](/docs/api/rate-limiting)).
 
 ## See also
 
-- [endpoints.md](/docs/api/endpoints) — every endpoint, request/response shape
-- [authentication.md](/docs/api/authentication) — the auth flow in detail, including token refresh and reuse detection over HTTP
+- [endpoints.md](/docs/api/endpoints) — every public/user-facing endpoint, request/response shape, with copyable `curl` commands
+- [oauth.md](/docs/api/oauth) — the OAuth flow across all six providers, including Apple's differences
+- [admin.md](/docs/api/admin) — the admin console surface, behind the operator role
+- [authentication.md](/docs/api/authentication) — the auth flow in detail, including token refresh, reuse detection, and the second-factor pause flow
 - [errors.md](/docs/api/errors) — the complete error code reference
 - [rate-limiting.md](/docs/api/rate-limiting) — both rate limiting layers explained

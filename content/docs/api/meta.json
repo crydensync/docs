@@ -1,1 +1,1 @@
-{ "title": "HTTP API", "pages": ["index", "endpoints", "authentication", "errors", "rate-limiting"] }
+{ "title": "HTTP API", "pages": ["index", "endpoints", "oauth", "admin", "authentication", "errors", "rate-limiting"] }

@@ -17,7 +17,7 @@ description: ""
 4. POST /v1/refresh      → rotates the refresh token, issues a new pair
 5. repeat step 3-4 as needed
 6. POST /v1/logout       → revokes the current session's refresh token
-   -- or --
+   or
    POST /v1/logout-all   → revokes every session for the user
 ```
 
@@ -51,3 +51,19 @@ This exact pattern is implemented in `sdk-js` — see [sdk/javascript.md](/docs/
 ## Session identity vs. token identity
 
 A "session" (as returned by `GET /v1/sessions`) corresponds to one login — one `family_id` in the engine's internal model. As that session's refresh token rotates over time, the session's `id` in the database changes with each rotation (a new row is created), but it remains part of the same family and represents the same continuous login from the user's perspective. Revoking "a session" via `DELETE /v1/sessions/{id}` revokes whatever the *current* token in that family is — it does not require knowing the current rotated token's ID specifically, since `GET /v1/sessions` always reflects the current, live state.
+
+## Second-factor pause flow
+
+TOTP, passkeys, and recovery codes all complete through the same shape, whether the primary login was a password, a magic link, or OAuth. When an account has a second factor enrolled, the primary login step does not return tokens — it pauses:
+
+```json
+{ "data": { "second_factor_required": true, "pending_token": "spt_...", "methods": ["totp", "passkey"] } }
+```
+
+`pending_token` is short-lived and single-use, and is its own token type — it cannot be used as an access token for anything else. `methods` lists which factors are actually enrolled for this account, so a client knows which completion endpoint(s) to offer:
+
+- `POST /v1/login/totp` — `{ "pending_token": "...", "code": "123456" }`
+- `POST /v1/login/passkey/begin` then `/v1/login/passkey/finish`
+- `POST /v1/login/recovery-code` — `{ "pending_token": "...", "code": "xxxx-xxxx" }`
+
+Whichever one succeeds returns the normal token pair. See [Endpoints](/docs/api/endpoints) for full request/response detail on each.

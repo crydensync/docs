@@ -1,0 +1,222 @@
+---
+title: "Admin Console"
+description: "Everything behind the operator role: users, security stats, delivery logs, and the AI-assisted admin tools. All read-only except the settings and anomaly-review routes."
+---
+
+Every endpoint on this page requires an access token carrying a `role: "admin"` claim, not just a valid one. An ordinary end user's token never has this claim at all — see below for how an account becomes an operator.
+
+## Becoming an operator
+
+There is deliberately **no HTTP endpoint** for this — a network-reachable "make me an admin" route is unnecessary attack surface for something that only ever needs to happen from a trusted machine with direct database access. Instead, a standalone command:
+
+```bash
+# from a machine with direct database access, not over HTTP
+./grant-operator -db "$DATABASE_URL" -email devray@example.com
+./grant-operator -db "$DATABASE_URL" -email devray@example.com -role superadmin
+./grant-operator -db "$DATABASE_URL" -email devray@example.com -revoke
+```
+
+Once granted, that user's next login (or token refresh) carries the `role` claim, and `RequireAdmin`-gated endpoints accept their token.
+
+## The one hard rule on this whole page
+
+Every AI-assisted endpoint below (the digest, the support assistant, the config tuning advisor) is read-only and surface-only by construction — none of them can lock an account, change a setting, or take any action. Where a suggestion needs to become a real change, it's returned for a human to explicitly save through the settings endpoints, never applied automatically. The settings and anomaly-review endpoints do write, but that's a human-triggered save or judgement call, not the AI tool acting on its own.
+
+## Users
+
+### `GET /admin/users`
+
+Exact-email search only — no partial/substring search, since that would mean writing SQL against cryden's own `users` table rather than calling `cryden.GetUser`.
+
+```bash
+curl "https://api.example.com/v1/admin/users?q=devray@example.com&limit=20&offset=0" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**Response `200`:**
+```json
+{ "data": { "users": [ { "id": "019f...", "email": "devray@example.com" } ], "match": "exact_email" } }
+```
+
+A search that finds nothing is an empty `200`, never `404`.
+
+### `GET /admin/users/{userID}`
+
+```bash
+curl https://api.example.com/v1/admin/users/019f... \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**Response `200`:**
+```json
+{ "data": { "id": "019f...", "email": "devray@example.com", "locked": false, "active_sessions": 2 } }
+```
+
+`active_sessions` is a count, not a list — listing devices here would expose every IP and user agent an account has ever signed in from to anyone holding an operator token.
+
+### `PUT` / `DELETE /admin/users/{userID}/metadata/{key}`
+
+Arbitrary per-user metadata, used for mapping JWT claims — cryden's own `User` type has no such field, this is entirely api-owned.
+
+```bash
+curl -X PUT https://api.example.com/v1/admin/users/019f.../metadata/tier \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"value": "pro"}'
+
+curl -X DELETE https://api.example.com/v1/admin/users/019f.../metadata/tier \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+## Security stats
+
+### `GET /admin/security/hash-migration`
+
+How many accounts have upgraded from bcrypt to Argon2id (or whatever the configured hasher is), computed from the engine's own `password_hash_upgraded` audit events.
+
+```bash
+curl https://api.example.com/v1/admin/security/hash-migration \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+### `GET /admin/security/mfa-adoption`
+
+Reports **events**, not a percentage of users — cryden's TOTP/passkey stores are per-user with no count/list-all method, so "what fraction of accounts have a factor enrolled" isn't a question the engine can answer, and a naive events-to-users ratio would misrepresent adoption (a user who enrolls, loses a phone, and disables contributes one enrollment and one disable, not steady coverage).
+
+```bash
+curl https://api.example.com/v1/admin/security/mfa-adoption \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+### `GET /admin/oauth/health`
+
+A lightweight reachability check against each configured provider's authorize endpoint — not a real OAuth flow.
+
+```bash
+curl https://api.example.com/v1/admin/oauth/health \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**Response `200`:**
+```json
+{ "data": { "google": "ok", "github": "ok", "microsoft": "degraded", "apple": "not_configured" } }
+```
+
+## Delivery logs
+
+### `GET /admin/webhooks/deliveries`
+
+```bash
+curl https://api.example.com/v1/admin/webhooks/deliveries \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+### `GET /admin/logging/recent`
+
+What was actually shipped to the configured cloud log vendor.
+
+```bash
+curl https://api.example.com/v1/admin/logging/recent \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+## Weekly digest
+
+### `GET /admin/digest`
+
+Runs the digest on demand. Deliberately does **not** write a history row — only the scheduled job does, so hitting this endpoint repeatedly doesn't fill history with near-identical reports.
+
+```bash
+curl https://api.example.com/v1/admin/digest \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+### `GET /admin/digest/history`
+
+```bash
+curl https://api.example.com/v1/admin/digest/history \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+## Support-ticket assistant
+
+### `GET /admin/support/diagnose`
+
+```bash
+curl "https://api.example.com/v1/admin/support/diagnose?email=devray@example.com" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+## Config tuning advisor
+
+### `GET /admin/config-tuning`
+
+Returns structured suggestions (`area`, `finding`, `suggestion`) rather than a pre-rendered text report, so a console can render individual cards.
+
+```bash
+curl https://api.example.com/v1/admin/config-tuning \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**"Apply" never means auto-apply.** A suggested value is meant to pre-fill the relevant settings field below — a human still has to explicitly save it.
+
+## Anomaly review
+
+Cryden's own anomaly/credential-stuffing detection records signals but has no concept of a human having looked at one — that review state is this api's own table.
+
+### `GET /admin/anomalies`
+
+```bash
+curl https://api.example.com/v1/admin/anomalies \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+### `PUT /admin/anomalies/{eventID}`
+
+```bash
+curl -X PUT https://api.example.com/v1/admin/anomalies/019f... \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"status": "confirmed"}'
+```
+
+`status` is one of `unreviewed`, `confirmed`, `dismissed`. Dismissing never deletes the underlying event — the record of who reviewed it and what they decided is kept even if they later change their mind back to `unreviewed`. Confirming takes no action on the account itself — no lock, no session revoke — that would be exactly the automatic action this whole console avoids.
+
+## Settings: LLM and database providers, and the Ask-AI widget
+
+These back the [Ask-AI widget](/docs/features#ai-assisted-admin-features) — an operator configures which model and which read-only database role it uses.
+
+### `GET` / `PUT` / `DELETE /admin/settings/llm-provider`
+
+```bash
+curl -X PUT https://api.example.com/v1/admin/settings/llm-provider \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"provider": "anthropic", "api_key": "sk-ant-...", "model": "claude-sonnet-4-6"}'
+```
+
+`DELETE` clears a configured credential — a settings screen with no way to remove one is a screen an operator can't leave.
+
+### `PUT /admin/settings/database-provider`
+
+```bash
+curl -X PUT https://api.example.com/v1/admin/settings/database-provider \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"connection_string": "postgres://readonly_user:...@host/db"}'
+```
+
+The server attempts a write on the supplied connection and refuses to store the credential unless that write is rejected — a role that *can* write, or a check that can't reach a conclusion either way, are both treated as a failure, never as a pass. The read-only requirement is not a checkbox to trust; cryden's own design decision is that this credential boundary, not just the query allowlist, is the real safety guarantee for this feature.
+
+### `GET` / `PUT /admin/settings/widget`
+
+Embed and scope configuration for the Ask-AI widget end users interact with.
+
+```bash
+curl -X PUT https://api.example.com/v1/admin/settings/widget \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": true, "allowed_origins": ["https://yourapp.com"], "entity_scope": ["sessions", "audit_events"]}'
+```
+
+> These three settings paths follow the pattern established by `llm-provider`; confirm the exact `database-provider`/`widget` paths against your deployment's `openapi/spec.yaml` before wiring a client against them, since that spec is known to lag new endpoints — see `docs/development/NEXT.md` in the `api` repo.
