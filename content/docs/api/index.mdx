@@ -36,6 +36,19 @@ https://your-deployment.example.com/v1/...
 
 The `/v1` prefix exists so that a future breaking change to the API contract can be introduced as `/v2` without breaking existing consumers still using `/v1` — the same reasoning that governs the engine's own `/v2` Go module path. One response shape did change within `/v1` already: `GET /v1/sessions` gained `label`/`device`/`location` fields when named sessions shipped — see [Endpoints](/docs/api/endpoints).
 
+## Interactive docs, out of the box
+
+Every running deployment serves its own interactive API reference, no separate hosting, no build step:
+
+```
+GET /v1/docs               — a Swagger UI page
+GET /v1/docs/openapi.yaml  — the spec itself
+```
+
+Open `http://localhost:8080/v1/docs` (or your deployment's own URL) right after starting the server and it's already there. Both routes are public — the spec documents every endpoint's own auth requirement, so the docs page carrying none is consistent with everything it describes — and both are identical regardless of whether the deployment runs on Postgres or SQLite.
+
+The Swagger UI assets are compiled into the binary itself (no CDN fetch at request time), which matters for the same reason the migrations are embedded rather than read from disk: a self-hosted auth API reaching out to a third party just to render its own documentation page would be exactly the kind of outbound dependency this project avoids everywhere else.
+
 ## Response envelope
 
 Every response is one of exactly two shapes.
