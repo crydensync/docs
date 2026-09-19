@@ -1,35 +1,28 @@
 ---
 title: "Rate Limiting"
-description: "Two independent rate-limiting layers apply to the API, for different purposes."
+description: "Two independent rate-limiting layers apply, for different purposes, and they don't share the same limitation."
 ---
 
-Two independent rate-limiting layers apply to the API, for different purposes.
+Two independent layers apply to every request, and they share a client-visible error code but not the same underlying limitation — worth reading past just "both return 429."
 
-## Layer 1: Engine-level, per-user
+## Layer 1: engine-level, per user
 
-Built into the `cryden` engine itself, applied specifically to `SignUp` and `Login`. Keyed by a combination of caller IP and email address. Default: 10 attempts per minute (configurable via `Config.RateLimitAttempts` / `Config.RateLimitWindow` when constructing the engine).
+Built into the `cryden` engine itself, applied to login, signup, and magic-link requests specifically. Default: `RATE_LIMIT_ATTEMPTS` attempts (10) per `RATE_LIMIT_WINDOW_SECONDS` window (60).
 
-**Purpose:** slow down credential-stuffing and brute-force attempts against specific accounts or from specific sources, at the exact operations where that matters most.
+**Distinct from account lockout**: this only slows rapid attempts within a short window, it does not lock anything. Account lockout is a separate, database-backed mechanism — see [design-decisions.md](/docs/design-decisions).
 
-**Distinct from account lockout:** this rate limiter only slows down rapid attempts within a short window — it does not lock an account. Account lockout (a separate mechanism — see [design-decisions.md](/docs/design-decisions)) is what blocks an account after repeated failures, and is database-backed rather than in-memory.
+**Can be made to share state across instances.** In-memory by default, but setting `REDIS_URL` swaps in the engine's Redis-backed limiter, sharing one window across every replica.
 
-## Layer 2: API-level, per-IP, whole-surface
+## Layer 2: edge-level, per IP, whole API
 
-Implemented in the `api` repository itself (`httpapi/ratelimit.go`), applied to every request across the entire API, regardless of endpoint. Default: 100 requests per minute per IP address, configurable via the `EDGE_RATE_LIMIT` environment variable.
+Implemented in this repository (`httpapi/ratelimit.go`), applied to every request regardless of endpoint. Default: 100 requests per minute per IP, tunable with `EDGE_RATE_LIMIT`. `OPTIONS` preflight requests are never counted — browsers issue these automatically, and they shouldn't consume a caller's real budget.
 
-**Purpose:** a coarse guard against any client hammering the API broadly — not specific to login/signup, and not something the framework-agnostic engine itself should have an opinion about, since it's a transport-layer (HTTP-specific) concern.
+**Cannot be made to share state across instances.** This is documented as an honest, permanent limitation of this specific layer, not a gap waiting on a config flag: it is in-memory and per-process with **no Redis-backed alternative at all**, unlike Layer 1. Each running instance keeps its own independent count, so a deployment behind a load balancer with more than one instance ends up with an effective limit closer to `EDGE_RATE_LIMIT × instance count` than the configured number. If that matters for a given deployment, the fix is putting a real rate limiter in front at the infrastructure level (a CDN, an API gateway) — this layer was never meant to be the last word on abuse at scale, it's a coarse backstop.
 
-CORS preflight (`OPTIONS`) requests are not counted against this limit, since browsers issue these automatically and they shouldn't consume a caller's real request budget.
+## Client IP, for both layers
 
-## Both layers return the same error code
+Read from `X-Forwarded-For` (its first entry) when present, falling back to the raw connection address otherwise. This is also what shows up in audit records and named-session labels — the same IP resolution feeds all three, so they can't disagree with each other about which address a request came from.
 
-Both layers surface `rate_limited` (`429`) to the client — the distinction between "the engine's per-user limiter" and "the API's per-IP edge limiter" only matters for server-side debugging, not for client-side error handling.
+## Both layers, one error code
 
-## A known, explicitly documented limitation of both layers
-
-Both rate limiters (the engine's and the API's) are **in-memory, per-process implementations.** This means:
-
-- Limits reset whenever the process restarts.
-- If a deployment runs more than one instance behind a load balancer, each instance maintains its own independent counters — the effective limit across the whole deployment becomes roughly `configured limit × number of instances`, not the configured limit.
-
-This is a known, accepted tradeoff for a single-instance deployment, not a bug. For a horizontally-scaled deployment where this matters, `Config.RateLimiter` accepts a Redis-backed implementation (`security.NewRedisRateLimiter`) shipped in the engine itself as of v2.5.0 — wire it via the `REDIS_URL` environment variable, following the same interface-first pattern used throughout the ecosystem. It shares counters across every instance, so the effective limit stays exactly what's configured regardless of how many replicas are running.
+Both surface `429 rate_limited` to the client. The distinction between "the engine's per-user limiter fired" and "the edge per-IP limiter fired" only matters for server-side debugging — client-side error handling can treat both identically.

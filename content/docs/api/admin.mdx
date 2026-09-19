@@ -1,44 +1,103 @@
 ---
 title: "Admin Console"
-description: "Everything behind the operator role: users, security stats, delivery logs, and the AI-assisted admin tools. All read-only except the settings and anomaly-review routes."
+description: "Every endpoint behind the operator role: security reports, users, delivery logs, and the AI-assisted admin tools. Three deliberate exceptions to read-only, everything else is a report."
 ---
 
-Every endpoint on this page requires an access token carrying a `role: "admin"` claim, not just a valid one. An ordinary end user's token never has this claim at all — see below for how an account becomes an operator.
+Every endpoint on this page requires an access token carrying a `role: "admin"` claim, not just a valid one.
+
+## Postgres only — the whole console, not parts of it
+
+**Every admin route answers `501 not_implemented_on_sqlite` on a SQLite deployment, before the token is even examined.** This is resolved once at router construction, not per request: on Postgres the admin routes run behind `RequireAdmin`; on SQLite they're a flat `501` regardless of who's asking.
+
+The reasoning is worth carrying into any client-facing message, because it's counterintuitive: `RequireAdmin` depends on the `operators` table, and a SQLite deployment has no such table at all. Checking the token first would tell a legitimate operator `403 not_operator` — which reads as "you personally lack access" when the truth is "this deployment has no console." `501` is a statement about the deployment, not about the caller.
+
+```bash
+# on a SQLite deployment, this is what every /v1/admin/* route answers,
+# even with a perfectly valid admin token:
+curl https://api.example.com/v1/admin/users \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+# → 501 { "error": { "code": "not_implemented_on_sqlite", ... } }
+```
 
 ## Becoming an operator
 
-There is deliberately **no HTTP endpoint** for this — a network-reachable "make me an admin" route is unnecessary attack surface for something that only ever needs to happen from a trusted machine with direct database access. Instead, a standalone command:
+There is deliberately **no HTTP endpoint** for this — a network-reachable "make me an admin" route is unnecessary attack surface for something that only ever needs to happen from a trusted machine with direct database access.
 
 ```bash
-# from a machine with direct database access, not over HTTP
 ./grant-operator -db "$DATABASE_URL" -email devray@example.com
 ./grant-operator -db "$DATABASE_URL" -email devray@example.com -role superadmin
 ./grant-operator -db "$DATABASE_URL" -email devray@example.com -revoke
 ```
 
-Once granted, that user's next login (or token refresh) carries the `role` claim, and `RequireAdmin`-gated endpoints accept their token.
+Once granted, that account's *next* login or token refresh carries the `role` claim — not retroactively over an already-issued token.
 
-## The one hard rule on this whole page
+## The read-only rule, and its three named exceptions
 
-Every AI-assisted endpoint below (the digest, the support assistant, the config tuning advisor) is read-only and surface-only by construction — none of them can lock an account, change a setting, or take any action. Where a suggestion needs to become a real change, it's returned for a human to explicitly save through the settings endpoints, never applied automatically. The settings and anomaly-review endpoints do write, but that's a human-triggered save or judgement call, not the AI tool acting on its own.
+The engine's AI-assisted admin tools are read-only and surface-only by construction, and that rule extends to this whole console — but it covers the AI *tools* specifically, not literally every route under `/v1/admin`. There are exactly three places this surface writes, each a named exception rather than a gap in the rule:
+
+1. **Per-user metadata** — a write is the entire feature.
+2. **The flagged-event review queue** — an operator recording a judgement they made by hand; nothing here can act on the account itself.
+3. **Settings** — a human-confirmed save, the one place a tuning suggestion may end up after a person chooses to apply it.
+
+None of the three is reachable from any AI-assisted handler — no suggestion is ever accepted as input to a write.
+
+## Security reports
+
+### `GET /admin/security/hash-migration`
+
+Reports what the deployment is *configured* to write, not what's actually stored — the engine exposes no bulk way to inspect stored hash algorithms.
+
+```bash
+curl "https://api.example.com/v1/admin/security/hash-migration?window_days=7" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**Response `200`:** `{ "data": { "hasher": { "algorithm": "argon2id", "memory_kib": 65536, "iterations": 3, "parallelism": 4 }, "total_users": 240, "upgraded_events": 58, "estimated_remaining": 182, "window_days": 7, "upgraded_events_in_window": 12 } }`
+
+`upgraded_events` counts events, not users — a user whose hash gets rewritten twice contributes two, so this number can exceed `total_users`. Watch `upgraded_events_in_window`, not the all-time total, to see whether migration is actually still draining — the all-time count only ever rises.
+
+### `GET /admin/security/mfa-adoption`
+
+**Deliberately not "N of M users have MFA."** The engine's TOTP and WebAuthn stores are per-user with no `Count`/`ListAll` — the only way to answer a real adoption percentage would be counting rows directly, which means SQL against the engine's own schema. So this reports events instead, and every field is named `*_events` so the number can't be misread as coverage.
+
+```bash
+curl "https://api.example.com/v1/admin/security/mfa-adoption?window_days=7" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**Response `200`:** `{ "data": { "total_users": 240, "window_days": 7, "factors": [ { "factor": "totp", "enrolled_events": 61, "removed_events": 4, "enrolled_events_in_window": 3, "removed_events_in_window": 0 } ] } }`
+
+Recovery codes are excluded — they're a fallback for an account that already has a factor, not a factor of their own.
+
+### `GET /admin/oauth/health`
+
+Bare `GET`s against each configured provider's authorize endpoint, not a real OAuth exchange — so a `4xx` counts as proof of life.
+
+```bash
+curl https://api.example.com/v1/admin/oauth/health \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+**Response `200`:** `{ "data": [ { "provider": "google", "configured": true, "status": "ok", "http_status": 400, "latency_ms": 82 }, { "provider": "apple", "configured": false, "status": "not_configured" } ] }`
+
+`status` is `ok` (any `4xx`), `degraded` (`5xx`), `unreachable` (no HTTP response), or `not_configured`. An unconfigured provider is never probed at all. All configured providers are probed concurrently, 5s timeout each.
 
 ## Users
 
 ### `GET /admin/users`
 
-Exact-email search only — no partial/substring search, since that would mean writing SQL against cryden's own `users` table rather than calling `cryden.GetUser`.
+**This is the only place in the API where an operator can see an account that isn't their own — so what's absent matters as much as what's present: no lock, no unlock, no password reset, no delete.** The engine's store exposes `LockAccount`; wiring it to a button here would make this repository the thing capable of locking someone out.
+
+Search is **exact-email and case-sensitive only** — `Alice@example.com` will not find `alice@example.com`. Partial search was declined, not deferred: a `LIKE` against the engine's own `users` table would be a second, silent definition of what a user is.
 
 ```bash
-curl "https://api.example.com/v1/admin/users?q=devray@example.com&limit=20&offset=0" \
+curl "https://api.example.com/v1/admin/users?q=devray@example.com&limit=50&offset=0" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-**Response `200`:**
-```json
-{ "data": { "users": [ { "id": "019f...", "email": "devray@example.com" } ], "match": "exact_email" } }
-```
+**Response `200`:** `{ "data": { "users": [ { "id": "019f...", "email": "devray@example.com", "created_at": "...", "updated_at": "...", "failed_attempts": 0, "locked": false, "locked_until": null } ], "total": 1, "limit": 50, "offset": 0, "match": "exact_email", "query": "devray@example.com" } }`
 
-A search that finds nothing is an empty `200`, never `404`.
+`match` is always `"exact_email"` or `"browse"`, so a client can label the result and explain a zero-result search rather than leaving an operator guessing whether the account exists. A search that finds nothing is an empty `200`, never `404`. `locked` is computed live from the lockout deadline, not mirrored from a stored flag — the engine clears a lockout by time passing, not by writing a value, so a `locked_until` already in the past correctly reports `locked: false`. `limit` accepts 1–500 (default 50); `offset` accepts 0–10000.
 
 ### `GET /admin/users/{userID}`
 
@@ -47,18 +106,18 @@ curl https://api.example.com/v1/admin/users/019f... \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-**Response `200`:**
-```json
-{ "data": { "id": "019f...", "email": "devray@example.com", "locked": false, "active_sessions": 2 } }
-```
+**Response `200`:** `{ "data": { "user": { ... same shape as above ... }, "active_sessions": 2, "recent_activity": [ { "type": "login_success", "created_at": "..." } ] } }`
 
-`active_sessions` is a count, not a list — listing devices here would expose every IP and user agent an account has ever signed in from to anyone holding an operator token.
+`active_sessions` is a **count, not a list** — listing them would expose every IP and user agent an account has signed in from to anyone holding an operator token. `recent_activity` is the account's own audit history, newest first, capped at 20. The password hash is never on this response regardless of what the underlying struct carries.
 
-### `PUT` / `DELETE /admin/users/{userID}/metadata/{key}`
+## Per-user metadata
 
-Arbitrary per-user metadata, used for mapping JWT claims — cryden's own `User` type has no such field, this is entirely api-owned.
+**The first of the three write exceptions.** Used for JWT claim mapping — these keys are merged into every access token issued for that user going forward.
 
 ```bash
+curl https://api.example.com/v1/admin/users/019f.../metadata \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
 curl -X PUT https://api.example.com/v1/admin/users/019f.../metadata/tier \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
@@ -68,155 +127,123 @@ curl -X DELETE https://api.example.com/v1/admin/users/019f.../metadata/tier \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-## Security stats
+**Response, all three:** `{ "data": { "user_id": "019f...", "metadata": { "tier": "pro" }, "reserved_claim_names": ["iss", "sub", "aud", "exp", "nbf", "iat", "jti", "role"] } }`
 
-### `GET /admin/security/hash-migration`
+A change lands on that user's **next** login or refresh, never retroactively on an already-issued token — the same latency as an operator grant. It's a per-key `PUT`, not a whole-map replace, specifically so two operators editing different fields of the same user can't clobber each other. `reserved_claim_names` is returned so a client can grey those out rather than an operator discovering the rule by being rejected — writing `sub` wouldn't be ignored, it would *fail* the affected user's next login, which is why it's refused where an operator can still see why.
 
-How many accounts have upgraded from bcrypt to Argon2id (or whatever the configured hasher is), computed from the engine's own `password_hash_upgraded` audit events.
+**Cost worth knowing:** this adds two queries to every login and refresh, for every user, whether or not they have any metadata set.
+
+**Errors:** `reserved_metadata_key` / `invalid_metadata_key` (`400`), `metadata_key_not_found` (`404`)
+
+## The flagged-event review queue
+
+**The second write exception.** Confirming an event takes no action on the account — no lock, no revoke, no threshold change. There's nothing here *to* trigger, which is what keeps this inside the read-only rule rather than being an exception to it in spirit.
 
 ```bash
-curl https://api.example.com/v1/admin/security/hash-migration \
+curl "https://api.example.com/v1/admin/anomalies?status=unreviewed&limit=50" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+curl -X PUT https://api.example.com/v1/admin/anomalies/019f... \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"status": "confirmed", "note": "verified with the user by phone"}'
+```
+
+`status` is one of `unreviewed`, `confirmed`, `dismissed` — **dismiss is a status, not a delete**. There's no `DELETE` on this route; withdrawing a judgement means setting `status` back to `unreviewed`, so the record of who reviewed it survives a changed mind. `status` is required in the `PUT` body — a review with no decision isn't a review. `note` is optional, capped at 500 characters. `reviewer_id` and `updated_at` come from the verified token and server clock, never the request body, and are both omitted entirely for an event nobody has reviewed yet.
+
+The queue only covers the two signal-carrying event types, `anomaly_detected` and `credential_stuffing_detected` — widening it would make the whole audit table the queue. The list is keyed on the audit event's own ID; acting on a stale ID is `404 audit_event_not_found`.
+
+**Errors:** `audit_event_not_found` (`404`), `invalid_review_status` / `invalid_review_note` (`400`)
+
+## Delivery and log history
+
+Both answer **`404 not_configured` when the underlying feature is off** — deliberately, not an empty list. With no webhook URL set, nothing writes a delivery row at all; an empty list would misleadingly read as "nothing has failed" rather than "nothing runs."
+
+```bash
+curl "https://api.example.com/v1/admin/webhooks/deliveries?status=failed&limit=50" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+curl "https://api.example.com/v1/admin/logging/recent?level=warn&limit=50" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-### `GET /admin/security/mfa-adoption`
+Webhook deliveries include the exact `payload` bytes that were sent (so a retry can be shown alongside the original), `status` (`pending`/`in_flight`/`delivered`/`failed`), and an **unredacted** IP — this is the record of what was actually sent to the receiver, so the redaction that applies to log shipping doesn't apply here. `response_code` is absent specifically when no response arrived at all (a timeout or connection failure), distinct from the receiver answering with an error status.
 
-Reports **events**, not a percentage of users — cryden's TOTP/passkey stores are per-user with no count/list-all method, so "what fraction of accounts have a factor enrolled" isn't a question the engine can answer, and a naive events-to-users ratio would misrepresent adoption (a user who enrolls, loses a phone, and disables contributes one enrollment and one disable, not steady coverage).
+Shipped log events are **the redacted, filtered copy**, not the full-detail line on the deployment's own stdout — reading this response is reading exactly what a hosted log aggregator would have received. `level` filtering means *at or above*: `level=warn` returns both warn and error.
+
+## Digest
+
+Two endpoints because they answer different questions, and only one of them can write.
 
 ```bash
-curl https://api.example.com/v1/admin/security/mfa-adoption \
+curl "https://api.example.com/v1/admin/digest?window_days=7" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+curl "https://api.example.com/v1/admin/digest/history?limit=20" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-### `GET /admin/oauth/health`
+`GET /admin/digest` builds a fresh digest ending now and **records nothing** — asking it twenty times doesn't fill history with twenty near-identical reports. `GET /admin/digest/history` reads only what a scheduled background job recorded; nothing on this surface can write there, and with no schedule configured it answers `404 not_configured` while the on-demand endpoint keeps working regardless. History entries store the digest's rendered text as it was at the time, since a digest describes a window that has already ended — re-running its underlying query later wouldn't reproduce the same report.
 
-A lightweight reachability check against each configured provider's authorize endpoint — not a real OAuth flow.
-
-```bash
-curl https://api.example.com/v1/admin/oauth/health \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
-**Response `200`:**
-```json
-{ "data": { "google": "ok", "github": "ok", "microsoft": "degraded", "apple": "not_configured" } }
-```
-
-## Delivery logs
-
-### `GET /admin/webhooks/deliveries`
-
-```bash
-curl https://api.example.com/v1/admin/webhooks/deliveries \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
-### `GET /admin/logging/recent`
-
-What was actually shipped to the configured cloud log vendor.
-
-```bash
-curl https://api.example.com/v1/admin/logging/recent \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
-## Weekly digest
-
-### `GET /admin/digest`
-
-Runs the digest on demand. Deliberately does **not** write a history row — only the scheduled job does, so hitting this endpoint repeatedly doesn't fill history with near-identical reports.
-
-```bash
-curl https://api.example.com/v1/admin/digest \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
-### `GET /admin/digest/history`
-
-```bash
-curl https://api.example.com/v1/admin/digest/history \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
-## Support-ticket assistant
-
-### `GET /admin/support/diagnose`
+## Support and tuning
 
 ```bash
 curl "https://api.example.com/v1/admin/support/diagnose?email=devray@example.com" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-## Config tuning advisor
-
-### `GET /admin/config-tuning`
-
-Returns structured suggestions (`area`, `finding`, `suggestion`) rather than a pre-rendered text report, so a console can render individual cards.
+**An unrecognized email is an answer (`found: false`), not a `404`** — "we've never seen this address" is exactly what a support ticket needs to hear. It describes a locked account; it can't unlock one, since the engine builds this through interfaces with no way to clear a lockout.
 
 ```bash
-curl https://api.example.com/v1/admin/config-tuning \
+curl "https://api.example.com/v1/admin/config-tuning?window_days=30" \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-**"Apply" never means auto-apply.** A suggested value is meant to pre-fill the relevant settings field below — a human still has to explicitly save it.
+**Response `200`:** structured suggestions, not prose — `{ "data": { "suggestions": [ { "area": "lockout", "finding": "...", "suggestion": "consider..." } ], "counts": { ... } } }`. Wording is always suggestive ("consider..."), never imperative, since nothing here has been applied. **This route only accepts `GET`** — there's no matching `POST` that takes a suggestion, which is the HTTP-level half of "pre-fill, never auto-apply": a suggestion becomes real only by a human saving it through the settings endpoints below. `window_days` defaults to 30, wider than the digest's week, since a config knob should be judged against a month of traffic.
 
-## Anomaly review
+## AI settings (the third write exception)
 
-Cryden's own anomaly/credential-stuffing detection records signals but has no concept of a human having looked at one — that review state is this api's own table.
+Nine endpoints, three settings, each `GET`/`PUT`/`DELETE`. Credentials here are sealed with AES-256-GCM under `SETTINGS_ENCRYPTION_KEY` before they reach the table — deliberately a different key from the engine's own `ENCRYPTION_KEY`, so rotating one never silently makes the other's rows unreadable.
 
-### `GET /admin/anomalies`
-
-```bash
-curl https://api.example.com/v1/admin/anomalies \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
-```
-
-### `PUT /admin/anomalies/{eventID}`
-
-```bash
-curl -X PUT https://api.example.com/v1/admin/anomalies/019f... \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"status": "confirmed"}'
-```
-
-`status` is one of `unreviewed`, `confirmed`, `dismissed`. Dismissing never deletes the underlying event — the record of who reviewed it and what they decided is kept even if they later change their mind back to `unreviewed`. Confirming takes no action on the account itself — no lock, no session revoke — that would be exactly the automatic action this whole console avoids.
-
-## Settings: LLM and database providers, and the Ask-AI widget
-
-These back the [Ask-AI widget](/docs/features#ai-assisted-admin-features) — an operator configures which model and which read-only database role it uses.
-
-### `GET` / `PUT` / `DELETE /admin/settings/llm-provider`
+### LLM provider
 
 ```bash
 curl -X PUT https://api.example.com/v1/admin/settings/llm-provider \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"provider": "anthropic", "api_key": "sk-ant-...", "model": "claude-sonnet-4-6"}'
+  -d '{"kind": "anthropic", "model": "claude-sonnet-4-6", "api_key": "sk-ant-...", "max_tokens": 1024}'
 ```
 
-`DELETE` clears a configured credential — a settings screen with no way to remove one is a screen an operator can't leave.
+**Response (`GET`/`PUT`/`DELETE` all return this shape):** `{ "data": { "kind": "anthropic", "model": "claude-sonnet-4-6", "max_tokens": 1024, "api_key_set": true, "configured": true } }`
 
-### `PUT /admin/settings/database-provider`
+`api_key` is required on **every** write — there's no "leave blank to keep the existing key." There's no field anywhere in the response that could leak or mask the key; a client renders "saved" purely from `api_key_set`.
+
+### Database provider
 
 ```bash
 curl -X PUT https://api.example.com/v1/admin/settings/database-provider \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"connection_string": "postgres://readonly_user:...@host/db"}'
+  -d '{"label": "Analytics read replica", "dsn": "postgres://readonly_user:...@host/db", "max_rows": 100}'
 ```
 
-The server attempts a write on the supplied connection and refuses to store the credential unless that write is rejected — a role that *can* write, or a check that can't reach a conclusion either way, are both treated as a failure, never as a pass. The read-only requirement is not a checkbox to trust; cryden's own design decision is that this credential boundary, not just the query allowlist, is the real safety guarantee for this feature.
+**Response:** `{ "data": { "label": "Analytics read replica", "max_rows": 100, "dsn_set": true, "host": "host", "database": "db", "configured": true } }` — the DSN itself has no field at all in the response, by type, not just by omission.
 
-### `GET` / `PUT /admin/settings/widget`
+**This write is noticeably slower than its neighbors, on purpose.** The server connects with the supplied credentials and *attempts a write* against a temporary table before storing anything — nothing is saved unless that write is rejected. Three outcomes, and the third is the one that matters: the write being refused (SQLSTATE `42501`) is the only pass; the write succeeding is `400 database_role_not_read_only`; and anything else — a timeout, a connection error, an ambiguous result — is `400 database_role_unverified`, treated as a failure, **not** as a pass. A connection that couldn't be tested is not a credential that was verified. This isn't defensive extra caution — the engine's own design decision is that this credential boundary, not the query allowlist, is what actually makes the AI query surface safe.
 
-Embed and scope configuration for the Ask-AI widget end users interact with.
+### Ask-AI widget config
+
+The one setting here that isn't a credential — nothing to redact, so this is both the `PUT` body and the `GET` response shape.
 
 ```bash
-curl -X PUT https://api.example.com/v1/admin/settings/widget \
+curl -X PUT https://api.example.com/v1/admin/settings/ask-ai-widget \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"enabled": true, "allowed_origins": ["https://yourapp.com"], "entity_scope": ["sessions", "audit_events"]}'
+  -d '{"enabled": true, "allowed_origins": ["https://yourapp.com"], "entities": ["sessions", "audit_events"], "greeting": "Ask me about your account", "placeholder": "e.g. what sessions do I have open?"}'
 ```
 
-> These three settings paths follow the pattern established by `llm-provider`; confirm the exact `database-provider`/`widget` paths against your deployment's `openapi/spec.yaml` before wiring a client against them, since that spec is known to lag new endpoints — see `docs/development/NEXT.md` in the `api` repo.
+`allowed_origins` (max 20) refuses a literal `"*"` by name — the widget answers questions about the signed-in user's own sessions and audit events, so a wildcard would let any page on the internet ask on a visitor's behalf. `entities` (max 8) is validated against the engine's own allowlist directly, not a copy of it, and is the one field here with real teeth: it's enforced in front of the provider, since the engine's own scoping is per-user but covers every entity it allowlists. `greeting` is required (max 200) when `enabled` is true; `placeholder` is optional (max 200).
+
+**`DELETE` exists on all three** specifically so a settings screen always has a way to clear a credential — a screen with no way to leave isn't done.
+
+**Errors across this section:** `not_configured` (`404`, unset `SETTINGS_ENCRYPTION_KEY` is not a startup failure, just this section going dark), `invalid_llm_provider` / `invalid_database_provider` / `invalid_ask_ai_widget` (`400`), `database_role_not_read_only` / `database_role_unverified` (`400`), `setting_undecryptable` (`409` — distinct from "not configured": the row exists, but `SETTINGS_ENCRYPTION_KEY` has likely changed since it was written; clearing the setting still works without the old key).

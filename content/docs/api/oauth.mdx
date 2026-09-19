@@ -1,55 +1,51 @@
 ---
 title: "OAuth"
-description: "Login/signup with Google, GitHub, Microsoft, Discord, GitLab, or Apple. The flow involves a browser redirect, so it doesn't fit a single curl command."
+description: "Login/signup with Google, GitHub, Microsoft, Discord, GitLab, or Apple. The flow involves a browser redirect, so most of it doesn't fit a single curl command."
 ---
 
-Six providers are supported: Google, GitHub, Microsoft, Discord, GitLab, and Apple. The route shape is identical for all six — only the provider's own authorize/token endpoints and how identity comes back differ, and that difference is handled server-side, not something a client needs to know about.
+Six providers: `google`, `github`, `microsoft`, `discord`, `gitlab`, `apple`. The router is provider-agnostic via a `{provider}` path parameter — every provider but Apple is a switch-statement case plus its own client ID/secret env vars, not a routing difference.
 
 ## Routes
 
-```
-GET /v1/oauth/{provider}            — starts the flow, redirects to the provider
-GET /v1/oauth/{provider}/callback   — the provider redirects back here
-GET /v1/oauth/{provider}/link       — requires auth; links a provider to the current account
-GET /v1/oauth/{provider}/link/callback
-```
+| Method | Path | Auth | Result |
+|---|---|---|---|
+| `GET` | `/oauth/{provider}` | public | `302` to the provider's consent screen |
+| `GET` | `/oauth/{provider}/callback` | public | `200` tokens, or the paused second-factor shape |
+| `GET` | `/oauth/{provider}/link` | **requires auth** | `302` to the provider |
+| `GET` | `/oauth/{provider}/link/callback` | public | `200 {"data":{"status":"linked","provider":"..."}}` |
 
-`{provider}` is one of `google`, `github`, `microsoft`, `discord`, `gitlab`, `apple`. A provider with no credentials configured on the server returns `oauth_provider_not_configured`.
-
-## The flow, from a browser
-
-1. Redirect the user's browser to `GET /v1/oauth/{provider}` (a plain link works, this isn't an API call your JS makes directly).
-2. The user authenticates with the provider and is redirected back to `/v1/oauth/{provider}/callback`.
-3. The callback either logs the user in (existing linked account), signs them up (no matching account or link yet), or — if the provider's email matches an existing password-based account that isn't linked — returns `oauth_email_conflict` rather than auto-linking.
+A provider with no credentials configured on the server answers `404 oauth_provider_not_configured` — this is a normal runtime state, not a startup failure, so a deployment can enable providers incrementally.
 
 ```bash
-# not something you curl directly — open in a browser:
+# not something you curl directly — a browser redirect:
 open https://api.example.com/v1/oauth/google
 ```
 
-**Successful callback response `200`:** same shape as `/login`, including the paused-login shape if the account also has a second factor enrolled.
+An OAuth login is still a login: if the account also has a second factor enrolled, the callback returns the same paused shape `/login` would — see [Authentication](/docs/api/authentication).
 
-**Errors:** `oauth_provider_not_configured` (`404`), `oauth_email_conflict` (`409`) — see below.
+## Never auto-link
 
-## Resolving `oauth_email_conflict`
+When a provider returns an email that already belongs to an existing password-based account, the answer is `409 oauth_email_conflict`, with a message naming the provider — this is deliberately not resolved silently and is not folded into a generic login failure, since auto-linking on email match alone is treated as an account-takeover vector.
 
-Auto-linking on email match alone is treated as an account-takeover vector — a provider's email verification could theoretically have an edge case, so it's never trusted as sole proof of identity for linking. The resolution is explicit:
-
+**Resolution:**
 1. The user logs in with their existing password via `/v1/login`.
-2. With a valid access token, call `GET /v1/oauth/{provider}/link` to start the linking flow, then complete it at `/v1/oauth/{provider}/link/callback`.
+2. With a valid access token, `GET /v1/oauth/{provider}/link` starts linking, completed at `/v1/oauth/{provider}/link/callback`.
 
-```bash
-# after a normal password login, with a valid access token:
-open "https://api.example.com/v1/oauth/google/link"
-```
+## Why `link/callback` is public despite linking requiring auth
 
-## Apple is genuinely different
+A browser redirect coming back from a provider carries no `Authorization` header at all — there's no way for it to. Instead, the linking user's identity travels in a short-lived, HMAC-signed cookie that `link` sets before redirecting, signed with `JWT_SECRET` and verified on return rather than trusted blindly. A tampered cookie cannot be used to link a different account. The cookie lives for 600 seconds — long enough for a real provider round trip, short enough that a stale one is useless.
 
-The other five providers are mechanically the same OAuth2 authorization-code flow. Apple isn't:
+## Errors
 
-- Apple's client "secret" is a JWT the server generates itself, signed with a private key from Apple's developer console, and it's short-lived — it gets regenerated periodically, it isn't a static string like every other provider's secret.
-- The user's email arrives inside a signed `id_token` JWT from the token response, not from a separate userinfo call. The server verifies that token's signature, audience, issuer, and expiry against Apple's published JWKS before trusting the email inside it.
-- Apple only sends the user's name on the **first** authorization ever, and never again after that — this deployment doesn't capture it at all, only the email from the `id_token`.
-- The callback uses `response_mode=query` specifically so the same `GET` callback route every other provider uses works unchanged, rather than needing a separate `POST` handler for Apple's form-post response mode.
+`oauth_provider_not_configured` (404), `oauth_state_mismatch` (400), `oauth_email_not_available` (400), `oauth_identity_verification_failed` (400), `oauth_link_session_missing` (400), `oauth_link_not_configured` (500), `oauth_email_conflict` (409), `oauth_identity_already_linked` (409).
 
-None of this changes anything from a client's perspective — the routes and response shapes are identical to every other provider. It only means Apple logins take a different path server-side.
+## Apple is the one provider that isn't another switch case
+
+The other five are the same OAuth2 authorization-code flow with different URLs. Apple genuinely isn't:
+
+- Apple's client "secret" isn't a static string — it's an ES256 JWT this server **signs itself, per exchange**, from a private key. That means Apple needs all four of `APPLE_CLIENT_ID` (the Services ID, e.g. `com.example.web` — not the app's bundle ID), `APPLE_TEAM_ID`, `APPLE_KEY_ID`, and `APPLE_PRIVATE_KEY` (the contents of the `.p8` key file), where every other provider needs only a client ID and a client secret.
+- A PEM-format private key can't sit on one line of a `.env` file, so literal `\n` sequences in `APPLE_PRIVATE_KEY` are converted to real newlines — but only when the value actually looks like it needs that, so a key supplied through a real secret manager (which already has real newlines) is left untouched.
+- The user's email comes from the token response's `id_token`, a signed JWT, verified against Apple's own published JWKS before anything inside it is trusted — not from a separate userinfo call the way the other five work.
+- Apple sends the user's name only on the **first** authorization ever, never again after that; this deployment doesn't attempt to capture it at all, only the email from the verified `id_token`.
+
+None of this is visible from a client's perspective — routes and response shapes are identical to every other provider. It only means an Apple login takes a different path once it reaches the server.
